@@ -1,4 +1,5 @@
 import datetime
+import math
 import httpx
 from typing import List
 
@@ -30,6 +31,18 @@ from jarvis_command_sdk import (
 )
 
 # Secrets arrive via the SDK's execute() wrapper — see run() below.
+
+# Board tiles came with SDK 0.25.0; on an older node the command works and offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ValueTile
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = ValueTile = None
+
+# Chart tiles came with SDK 0.30.0; an older node offers only the "now" tile.
+try:
+    from jarvis_command_sdk import ChartSeries, ChartTile
+except ImportError:  # pragma: no cover - older SDK
+    ChartSeries = ChartTile = None
 
 try:
     from utils.date_util import extract_dates_from_datetimes, extract_date_from_datetime
@@ -135,6 +148,38 @@ def _summarize_hourly(
             "description": weather[0].get("description", "unknown"),
         })
     return out
+
+
+def _owm_icon(condition_id: int, is_day: bool = True) -> str:
+    """A MaterialCommunityIcons name for an OpenWeather condition id, for the board tile."""
+    if 200 <= condition_id < 300:
+        return "weather-lightning-rainy"
+    if condition_id in (502, 503, 504, 522, 531):
+        return "weather-pouring"
+    if condition_id in (511, 611, 612, 613, 615, 616):
+        return "weather-snowy-rainy"
+    if 300 <= condition_id < 600:
+        return "weather-rainy"
+    if 600 <= condition_id < 700:
+        return "weather-snowy"
+    if 700 <= condition_id < 800:
+        return "weather-fog"
+    if condition_id == 800:
+        return "weather-sunny" if is_day else "weather-night"
+    if condition_id in (801, 802):
+        return "weather-partly-cloudy" if is_day else "weather-night-partly-cloudy"
+    return "weather-cloudy"
+
+
+def _sample_chart():
+    """The store's sample for the "next24" tile: a raw December day, from a fixed date."""
+    start = datetime.datetime(2026, 12, 16, 12, tzinfo=datetime.timezone.utc)
+    hours = [start + datetime.timedelta(hours=h) for h in range(24)]
+    temp = [round(38.6 + 7.3 * math.sin((h - 4) / 24 * 2 * math.pi), 1) for h in range(24)]
+    return ChartTile(kind="line", unit="°F", series=[
+        ChartSeries("Temperature", list(zip(hours, temp))),
+        ChartSeries("Feels like", [(t, round(v - 5.8 + 1.4 * math.cos(i / 3), 1)) for i, (t, v) in enumerate(zip(hours, temp))]),
+    ])
 
 
 class OpenWeatherCommand(IJarvisCommand):
@@ -342,6 +387,99 @@ class OpenWeatherCommand(IJarvisCommand):
         return PreRouteResult(arguments={
             "resolved_datetimes": [get_example_date_with_offset(1)],
         })
+
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None:
+            return []
+        location = JarvisParameter(
+            "location", "string", required=False, default=None,
+            description="A city (e.g. Miami,FL,US); empty uses the default location",
+        )
+        # The store's sample (SDK 0.26.0); an older SDK's BoardTile has no preview.
+        preview = {}
+        if "preview" in getattr(BoardTile, "__dataclass_fields__", {}):
+            preview["preview"] = ValueTile(
+                value="47°", label="Light rain", icon="weather-rainy", detail="H 51 · L 38 · Portland",
+            )
+        tiles = [
+            BoardTile(
+                id="now",
+                title="Weather",
+                shape="value",
+                description="The temperature and conditions now, with today's high and low",
+                params=[location],
+                refresh_seconds=1800,
+                **preview,
+            ),
+        ]
+        if ChartTile is not None:
+            tiles.append(BoardTile(
+                id="next24",
+                title="Next 24 hours",
+                shape="chart",
+                description="The temperature and what it feels like, hour by hour, for the next day",
+                sizes=["wide", "large"],
+                params=[location],
+                refresh_seconds=3600,
+                preview=_sample_chart(),
+            ))
+        return tiles
+
+    def _tile_onecall(self, params: dict) -> tuple[dict, str, str]:
+        """One Call data for a tile's place: (data, unit system, place name)."""
+        from jarvis_command_sdk import JarvisStorage
+
+        storage = JarvisStorage(self.command_name)
+        api_key = storage.get_secret("OPENWEATHER_API_KEY")
+        if not api_key:
+            raise ValueError("No OpenWeather API key: add one in the package's settings")
+        city = (params.get("location") or "").strip() or storage.get_secret("OPENWEATHER_LOCATION") or get_current_location()
+        if not city:
+            raise ValueError("No location: set a default location in the package's settings")
+        units = (storage.get_secret("OPENWEATHER_UNITS") or "imperial").lower()
+        geo = httpx.get("https://api.openweathermap.org/geo/1.0/direct",
+                        params={"q": city, "limit": 1, "appid": api_key}, timeout=10)
+        geo.raise_for_status()
+        places = geo.json()
+        if not places:
+            raise ValueError(f"Couldn't find {city!r}")
+        place = places[0]
+        resp = httpx.get("https://api.openweathermap.org/data/3.0/onecall", params={
+            "lat": place["lat"], "lon": place["lon"], "units": units,
+            "exclude": "minutely,alerts", "appid": api_key,
+        }, timeout=10)
+        resp.raise_for_status()
+        return resp.json(), units, place.get("name") or city.split(",")[0]
+
+    def tile_data(self, tile_id: str, params: dict, request_info: RequestInformation):
+        """The "now" tile (the temperature, the conditions, today's high and low) or the
+        "next24" chart (hourly temperature and feels-like)."""
+        if tile_id == "next24" and ChartTile is not None:
+            data, units, _ = self._tile_onecall(params)
+            hourly = (data.get("hourly") or [])[:24]
+            times = [datetime.datetime.fromtimestamp(h["dt"], datetime.timezone.utc) for h in hourly]
+            series = [
+                ChartSeries(label, list(zip(times, [h.get(key) for h in hourly])))
+                for label, key in (("Temperature", "temp"), ("Feels like", "feels_like"))
+            ]
+            return ChartTile(kind="line", unit=_UNIT_SYMBOLS.get(units, "°F"), series=series)
+        if tile_id != "now":
+            raise ValueError(f"Unknown tile {tile_id!r}")
+        data, units, place = self._tile_onecall(params)
+        cur = data["current"]
+        weather = (cur.get("weather") or [{}])[0]
+        today = ((data.get("daily") or [{}])[0]).get("temp") or {}
+        # Half up, as a thermometer reads: round() would show 60.5 as 60.
+        deg = lambda t: math.floor(t + 0.5)  # noqa: E731
+        mark = " K" if units == "kelvin" else "°"
+        detail = [f"H {deg(today['max'])} · L {deg(today['min'])}"] if "max" in today and "min" in today else []
+        return ValueTile(
+            value=f"{deg(cur['temp'])}{mark}",
+            label=(weather.get("description") or "unknown").capitalize(),
+            icon=_owm_icon(int(weather.get("id") or 804), not str(weather.get("icon", "d")).endswith("n")),
+            detail=" · ".join(detail + [place]),
+        )
 
     def run(self, request_info: RequestInformation, *, secrets: dict, **kwargs) -> CommandResponse:
         api_key = secrets.get("OPENWEATHER_API_KEY")
